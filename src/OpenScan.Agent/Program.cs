@@ -107,7 +107,11 @@ app.Use(async (context, next) =>
 });
 
 app.UseCors();
-app.UseWebSockets();
+app.UseWebSockets(new WebSocketOptions
+{
+    // Ping régulier : évite qu'un antivirus / proxy / pare-feu coupe une connexion jugée inactive
+    KeepAliveInterval = TimeSpan.FromSeconds(15),
+});
 
 var api = app.MapGroup("/api/v1");
 
@@ -226,7 +230,7 @@ api.MapPost("/scans/{id}/resume", (string id, [FromQuery] int? fromPage, JobMana
 api.MapPost("/scans/{id}/retry", (string id, JobManager jobs, CancellationToken ct) =>
     ScanEndpoints.RetryScanAsync(id, jobs, ct));
 
-app.Map("/ws", async (HttpContext context, IEventBus eventBus) =>
+app.Map("/ws", async (HttpContext context, IEventBus eventBus, ILoggerFactory loggerFactory) =>
 {
     if (!context.WebSockets.IsWebSocketRequest)
     {
@@ -234,31 +238,73 @@ app.Map("/ws", async (HttpContext context, IEventBus eventBus) =>
         return;
     }
 
+    var log = loggerFactory.CreateLogger("OpenScan.WebSocket");
     using var socket = await context.WebSockets.AcceptWebSocketAsync();
+    using var cts = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
     var channel = Channel.CreateUnbounded<AgentEvent>();
     using var subscription = eventBus.Subscribe(evt =>
     {
         channel.Writer.TryWrite(evt);
         return Task.CompletedTask;
     });
+    log.LogInformation("WebSocket client connecté ({Remote})", context.Connection.RemoteIpAddress);
+
+    // Lecture : traite les trames de contrôle (pong, close) et détecte la fermeture côté client.
+    var receiveTask = Task.Run(async () =>
+    {
+        var buffer = new byte[1024];
+        try
+        {
+            while (!cts.IsCancellationRequested && socket.State == WebSocketState.Open)
+            {
+                var result = await socket.ReceiveAsync(buffer, cts.Token);
+                if (result.MessageType == WebSocketMessageType.Close) break;
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (WebSocketException ex) { log.LogInformation("WebSocket client interrompu : {Message}", ex.Message); }
+        finally { cts.Cancel(); }
+    });
+
+    // Battement : un message applicatif toutes les 10 s quand aucun événement ne passe
+    // (préchauffage du scanner, longues pages TWAIN…), pour que la connexion ne paraisse jamais inactive.
+    var heartbeatTask = Task.Run(async () =>
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cts.Token))
+                channel.Writer.TryWrite(new AgentEvent { Event = "agent.heartbeat" });
+        }
+        catch (OperationCanceledException) { }
+    });
 
     try
     {
-        await foreach (var evt in channel.Reader.ReadAllAsync(context.RequestAborted))
+        await foreach (var evt in channel.Reader.ReadAllAsync(cts.Token))
         {
             var json = JsonSerializer.SerializeToUtf8Bytes(evt, WebSocketJsonOptionsHolder.Options);
-            await socket.SendAsync(json, WebSocketMessageType.Text, endOfMessage: true, context.RequestAborted);
+            await socket.SendAsync(json, WebSocketMessageType.Text, endOfMessage: true, cts.Token);
         }
     }
-    catch (OperationCanceledException)
+    catch (OperationCanceledException) { }
+    catch (WebSocketException ex)
     {
+        log.LogWarning("Envoi WebSocket interrompu : {Message}", ex.Message);
     }
     finally
     {
-        if (socket.State == WebSocketState.Open)
+        cts.Cancel();
+        await Task.WhenAll(receiveTask, heartbeatTask);
+        if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
         {
-            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "closing", CancellationToken.None);
+            try
+            {
+                await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "closing", CancellationToken.None);
+            }
+            catch (WebSocketException) { }
         }
+        log.LogInformation("WebSocket client déconnecté");
     }
 });
 
