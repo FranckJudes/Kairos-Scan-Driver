@@ -107,6 +107,22 @@ app.Use(async (context, next) =>
 });
 
 app.UseCors();
+
+app.Use(async (context, next) =>
+{
+    try
+    {
+        await next();
+    }
+    catch (Exception ex) when (!context.Response.HasStarted && !context.RequestAborted.IsCancellationRequested)
+    {
+        app.Logger.LogError(ex, "Erreur non gérée sur {Method} {Path}", context.Request.Method, context.Request.Path);
+        await Results.Problem(
+            title: "DriverError",
+            detail: ex.Message,
+            statusCode: StatusCodes.Status500InternalServerError).ExecuteAsync(context);
+    }
+});
 app.UseWebSockets(new WebSocketOptions
 {
     // Ping régulier : évite qu'un antivirus / proxy / pare-feu coupe une connexion jugée inactive

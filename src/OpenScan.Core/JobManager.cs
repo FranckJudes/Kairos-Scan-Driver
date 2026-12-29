@@ -224,6 +224,11 @@ public sealed class JobManager
             await PublishJobEvent(EventNames.ScanError, job, ct);
             throw;
         }
+        catch
+        {
+            _deviceManager.Release(job.ScannerId);
+            throw;
+        }
 
         var jobCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _runningJobs[job.Id] = jobCts;
