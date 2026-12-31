@@ -107,6 +107,27 @@ app.Use(async (context, next) =>
 });
 
 app.UseCors();
+
+// Une erreur non prévue (pilote, COM, base locale) doit rester une réponse normale : sinon
+// l'en-tête CORS est perdu et le navigateur masque la cause derrière une « erreur CORS ».
+app.Use(async (context, next) =>
+{
+    try
+    {
+        await next();
+    }
+    catch (Exception ex) when (!context.Response.HasStarted && !context.RequestAborted.IsCancellationRequested)
+    {
+        app.Logger.LogError(ex, "Erreur non gérée sur {Method} {Path}", context.Request.Method, context.Request.Path);
+        var problem = ex is ScanEngineException scanError
+            ? scanError.ToProblem()
+            : Results.Problem(
+                title: nameof(ErrorCode.BackendError),
+                detail: $"Erreur de l'agent de numérisation : {ex.Message}",
+                statusCode: StatusCodes.Status500InternalServerError);
+        await problem.ExecuteAsync(context);
+    }
+});
 app.UseWebSockets(new WebSocketOptions
 {
     // Ping régulier : évite qu'un antivirus / proxy / pare-feu coupe une connexion jugée inactive

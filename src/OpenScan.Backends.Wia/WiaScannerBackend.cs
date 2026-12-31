@@ -23,10 +23,6 @@ public sealed class WiaScannerBackend(ILogger<WiaScannerBackend> logger) : IScan
     private const string VerticalResolutionProperty = "Vertical Resolution";
     private const string CurrentIntentProperty = "Current Intent";
     private const string PageSizeProperty = "Page Size";
-    // WIA_PAGE_AUTO (Wiadef.h) — demande au pilote de détecter lui-même la vraie taille du
-    // document plutôt que d'utiliser la zone de scan par défaut (souvent la surface maximale du
-    // scanner), qui laisse sinon une marge/bande blanche si le document est plus petit.
-    private const int WiaPageAuto = 100;
 
     private readonly ConcurrentDictionary<string, ResolvedJobSettings> _jobSettings = new();
 
@@ -111,6 +107,18 @@ public sealed class WiaScannerBackend(ILogger<WiaScannerBackend> logger) : IScan
     {
         RequireWindows(scannerId, jobId: null);
 
+        try
+        {
+            return Task.FromResult(ReadCapabilities(scannerId));
+        }
+        catch (COMException ex)
+        {
+            throw ToScanEngineException(ex, scannerId, jobId: null);
+        }
+    }
+
+    private ScannerCapabilities ReadCapabilities(string scannerId)
+    {
         dynamic device = ConnectDevice(scannerId);
         int capabilitiesBitmask = TryReadDeviceProperty(device, DocumentHandlingCapabilitiesProperty, fallback: 0);
         var (adf, flatbed, duplex) = WiaCapabilityMapper.MapDocumentHandling(capabilitiesBitmask);
@@ -121,7 +129,7 @@ public sealed class WiaScannerBackend(ILogger<WiaScannerBackend> logger) : IScan
         var pixelFormats = new List<string> { "bw", "grayscale", "color" }; // WIA n'expose pas de liste fiable et standard ; les trois intents de base sont quasi-universels
         var bitDepths = new List<int> { 1, 8, 24 };
 
-        return Task.FromResult(new ScannerCapabilities
+        return new ScannerCapabilities
         {
             Sources = WiaCapabilityMapper.MapSources(capabilitiesBitmask).ToList(),
             Duplex = duplex,
@@ -130,7 +138,7 @@ public sealed class WiaScannerBackend(ILogger<WiaScannerBackend> logger) : IScan
             BitDepths = bitDepths,
             Adf = adf,
             Flatbed = flatbed
-        });
+        };
     }
 
     public Task ConfigureAsync(string scannerId, string jobId, EffectiveConfiguration configuration, CancellationToken ct = default)
@@ -143,18 +151,21 @@ public sealed class WiaScannerBackend(ILogger<WiaScannerBackend> logger) : IScan
         var pixelFormat = AsString(configuration.Effective.GetValueOrDefault("pixel_format"), "color");
         var pageSize = AsString(configuration.Effective.GetValueOrDefault("page_size"), "auto");
 
-        dynamic device = ConnectDevice(scannerId);
-        TrySetDeviceProperty(device, DocumentHandlingSelectProperty, WiaCapabilityMapper.ResolveDocumentHandlingSelect(requestedSource, duplex));
-
-        dynamic item = device.Items[1];
-        TrySetItemProperty(item, HorizontalResolutionProperty, resolution);
-        TrySetItemProperty(item, VerticalResolutionProperty, resolution);
-        TrySetItemProperty(item, CurrentIntentProperty, WiaCapabilityMapper.ResolveIntent(pixelFormat));
-        if (pageSize.Equals("auto", StringComparison.OrdinalIgnoreCase))
+        try
         {
-            // Sans ça, le pilote WIA scanne par défaut sa zone maximale (vitre/ADF complète),
-            // laissant une marge blanche autour de tout document plus petit que cette zone.
-            TrySetItemProperty(item, PageSizeProperty, WiaPageAuto);
+            dynamic device = ConnectDevice(scannerId);
+            TrySetDeviceProperty(device, DocumentHandlingSelectProperty, WiaCapabilityMapper.ResolveDocumentHandlingSelect(requestedSource, duplex));
+
+            dynamic item = device.Items[1];
+            TrySetItemProperty(item, HorizontalResolutionProperty, resolution);
+            TrySetItemProperty(item, VerticalResolutionProperty, resolution);
+            TrySetItemProperty(item, CurrentIntentProperty, WiaCapabilityMapper.ResolveIntent(pixelFormat));
+            // Sans valeur, le pilote garde son format par défaut (souvent Letter, qui rogne un A4)
+            TrySetItemProperty(item, PageSizeProperty, WiaCapabilityMapper.ResolvePageSize(pageSize));
+        }
+        catch (COMException ex)
+        {
+            throw ToScanEngineException(ex, scannerId, jobId);
         }
 
         _jobSettings[jobId] = new ResolvedJobSettings(
@@ -188,8 +199,17 @@ public sealed class WiaScannerBackend(ILogger<WiaScannerBackend> logger) : IScan
         var workDirectory = Path.Combine(Path.GetTempPath(), "openscan-wia", jobId);
         Directory.CreateDirectory(workDirectory);
 
-        dynamic device = ConnectDevice(scannerId);
-        dynamic item = device.Items[1];
+        dynamic device;
+        dynamic item;
+        try
+        {
+            device = ConnectDevice(scannerId);
+            item = device.Items[1];
+        }
+        catch (COMException ex)
+        {
+            throw ToScanEngineException(ex, scannerId, jobId);
+        }
 
         var pageNumber = 0;
         while (true)
@@ -213,14 +233,7 @@ public sealed class WiaScannerBackend(ILogger<WiaScannerBackend> logger) : IScan
                 }
                 else
                 {
-                    var code = WiaErrorMapper.MapErrorCode(ex.HResult);
-                    terminalError = new ScanEngineException(code, ex.Message, WiaErrorMapper.IsRecoverable(code))
-                    {
-                        Backend = Id,
-                        ScannerId = scannerId,
-                        JobId = jobId,
-                        TechnicalDetails = $"HRESULT=0x{unchecked((uint)ex.HResult):X8}"
-                    };
+                    terminalError = ToScanEngineException(ex, scannerId, jobId);
                 }
             }
 
@@ -289,6 +302,18 @@ public sealed class WiaScannerBackend(ILogger<WiaScannerBackend> logger) : IScan
                 JobId = jobId
             };
         }
+    }
+
+    private ScanEngineException ToScanEngineException(COMException ex, string scannerId, string? jobId)
+    {
+        var code = WiaErrorMapper.MapErrorCode(ex.HResult);
+        return new ScanEngineException(code, WiaErrorMapper.Describe(ex.HResult, ex.Message), WiaErrorMapper.IsRecoverable(code), ex)
+        {
+            Backend = Id,
+            ScannerId = scannerId,
+            JobId = jobId,
+            TechnicalDetails = $"HRESULT=0x{unchecked((uint)ex.HResult):X8}"
+        };
     }
 
     private static dynamic CreateDeviceManager()

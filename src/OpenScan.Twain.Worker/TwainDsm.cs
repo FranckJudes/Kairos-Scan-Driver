@@ -46,6 +46,7 @@ public static class TwainDsm
     public const ushort MSG_ENABLEDS = 0x0502;
     public const ushort MSG_PROCESSEVENT = 0x0601;
     public const ushort MSG_ENDXFER = 0x0701;
+    public const ushort MSG_STOPFEEDER = 0x0702;
 
     // Constantes Capabilities
     public const ushort CAP_FEEDERENABLED = 0x1002;

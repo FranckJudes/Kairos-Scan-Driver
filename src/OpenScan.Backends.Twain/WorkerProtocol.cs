@@ -11,6 +11,13 @@ namespace OpenScan.Backends.Twain;
 /// </summary>
 public static class WorkerProtocol
 {
+    /// <summary>
+    /// Fichier dont la présence demande au worker d'arrêter le chargeur. Un fichier, et non une commande :
+    /// pendant l'acquisition le worker pompe les messages Windows et ne lit pas son entrée standard.
+    /// </summary>
+    public static string StopFlagPath(string jobId) =>
+        Path.Combine(Path.GetTempPath(), "openscan-twain", jobId, "stop");
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,

@@ -324,7 +324,7 @@ public class JobManagerTests : IDisposable
         throw new TimeoutException($"Job '{jobId}' n'a pas atteint un état terminal à temps.");
     }
 
-    private sealed class InMemoryJobRepository : IJobRepository
+    internal sealed class InMemoryJobRepository : IJobRepository
     {
         private readonly ConcurrentDictionary<string, ScanJob> _jobs = new();
 
@@ -358,7 +358,7 @@ public class JobManagerTests : IDisposable
         };
     }
 
-    private sealed class InMemoryPageRepository : IPageRepository
+    internal sealed class InMemoryPageRepository : IPageRepository
     {
         private readonly ConcurrentDictionary<string, ScanPage> _pages = new();
 

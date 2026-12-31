@@ -56,10 +56,19 @@ public sealed class MinimalPdfExporter : IPdfExporter
             var wPt = (page.Width * 72.0) / dpi;
             var hPt = (page.Height * 72.0) / dpi;
 
-            var colorSpace = (page.PixelFormat?.Equals("gray", StringComparison.OrdinalIgnoreCase) == true ||
-                              page.PixelFormat?.Equals("grayscale", StringComparison.OrdinalIgnoreCase) == true)
-                ? "/DeviceGray"
-                : "/DeviceRGB";
+            var jpegStream = page.JpegStream;
+            if (!jpegStream.CanSeek)
+            {
+                var buffered = new MemoryStream();
+                await jpegStream.CopyToAsync(buffered, ct);
+                buffered.Position = 0;
+                jpegStream = buffered;
+            }
+
+            // Le nombre de canaux est lu dans l'image : un scan noir et blanc n'en a qu'un
+            var components = ReadJpegComponents(jpegStream)
+                ?? (page.PixelFormat is "gray" or "grayscale" or "bw" ? 1 : 3);
+            var colorSpace = components == 1 ? "/DeviceGray" : components == 4 ? "/DeviceCMYK" : "/DeviceRGB";
 
             // Objet Page
             offsets[pageObjId] = countingStream.BytesWritten;
@@ -78,20 +87,7 @@ public sealed class MinimalPdfExporter : IPdfExporter
 
             // Objet Image XObject (/Filter /DCTDecode pour flux JPEG natif)
             offsets[imageObjId] = countingStream.BytesWritten;
-            long jpegLength;
-            Stream jpegStream = page.JpegStream;
-            if (jpegStream.CanSeek)
-            {
-                jpegLength = jpegStream.Length - jpegStream.Position;
-            }
-            else
-            {
-                var ms = new MemoryStream();
-                await jpegStream.CopyToAsync(ms, ct);
-                ms.Position = 0;
-                jpegLength = ms.Length;
-                jpegStream = ms;
-            }
+            var jpegLength = jpegStream.Length - jpegStream.Position;
 
             await WriteAsciiAsync(countingStream,
                 $"{imageObjId} 0 obj\r\n<<\r\n  /Type /XObject\r\n  /Subtype /Image\r\n  /Width {page.Width}\r\n  /Height {page.Height}\r\n  /ColorSpace {colorSpace}\r\n  /BitsPerComponent 8\r\n  /Filter /DCTDecode\r\n  /Length {jpegLength}\r\n>>\r\nstream\r\n", ct);
@@ -116,6 +112,53 @@ public sealed class MinimalPdfExporter : IPdfExporter
             $"trailer\r\n<<\r\n  /Size {totalObjects + 1}\r\n  /Root 1 0 R\r\n>>\r\nstartxref\r\n{startXref}\r\n%%EOF\r\n", ct);
 
         await countingStream.FlushAsync(ct);
+    }
+
+    /// <summary>Nombre de composantes annoncé par l'en-tête SOF, ou null si le flux n'est pas un JPEG lisible.</summary>
+    private static int? ReadJpegComponents(Stream stream)
+    {
+        var start = stream.Position;
+        try
+        {
+            if (stream.ReadByte() != 0xFF || stream.ReadByte() != 0xD8)
+            {
+                return null;
+            }
+
+            while (true)
+            {
+                var value = stream.ReadByte();
+                while (value == 0xFF)
+                {
+                    value = stream.ReadByte();
+                }
+
+                if (value < 0 || value == 0xDA || value == 0xD9)
+                {
+                    return null;
+                }
+
+                var length = (stream.ReadByte() << 8) | stream.ReadByte();
+                if (length < 2)
+                {
+                    return null;
+                }
+
+                // SOF0 à SOF15, hors DHT (C4), JPG (C8) et DAC (CC)
+                if (value is >= 0xC0 and <= 0xCF and not (0xC4 or 0xC8 or 0xCC))
+                {
+                    stream.Seek(5, SeekOrigin.Current); // précision, hauteur, largeur
+                    var count = stream.ReadByte();
+                    return count > 0 ? count : null;
+                }
+
+                stream.Seek(length - 2, SeekOrigin.Current);
+            }
+        }
+        finally
+        {
+            stream.Position = start;
+        }
     }
 
     private static async Task WriteAsciiAsync(CountingStream stream, string text, CancellationToken ct)

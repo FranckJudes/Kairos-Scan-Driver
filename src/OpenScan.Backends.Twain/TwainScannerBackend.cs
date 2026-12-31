@@ -204,7 +204,8 @@ public sealed class TwainScannerBackend : IScannerBackend
             };
 
         var source = config.Effective.GetValueOrDefault("source")?.ToString() ?? "adf";
-        var duplex = config.Effective.TryGetValue("duplex", out var d) && d is true or "true" or 1;
+        var duplex = config.Effective.TryGetValue("duplex", out var d)
+            && (d?.ToString() is "True" or "true" or "1");
         var resolution = config.Effective.TryGetValue("resolution", out var r) && int.TryParse(r?.ToString(), out var res) ? res : 300;
         var pixelFormat = config.Effective.GetValueOrDefault("pixel_format")?.ToString() ?? "color";
         // "auto" (TWSS_NONE) laisse le pilote détecter la taille réelle du document — une valeur
@@ -212,8 +213,23 @@ public sealed class TwainScannerBackend : IScannerBackend
         // blanche en bas de page si le document est plus court que cette taille.
         var pageSize = config.Effective.GetValueOrDefault("page_size")?.ToString() ?? "auto";
 
+        // Reste d'un arrêt précédent (reprise d'un job en pause)
+        File.Delete(EnsureStopFlagDirectory(jobId));
+
         var process = StartWorkerProcess(workerPath);
         _activeWorkerProcesses[jobId] = process;
+
+        // Arrêt demandé : le worker stoppe le chargeur et referme le scanner ; il n'est tué que s'il ne répond plus
+        using var killTimer = new CancellationTokenSource();
+        using var killIfStuck = killTimer.Token.Register(() =>
+        {
+            try { process.Kill(entireProcessTree: true); } catch { /* déjà terminé */ }
+        });
+        using var stopOnCancel = ct.Register(() =>
+        {
+            RequestStop(jobId);
+            killTimer.CancelAfter(StopTimeout);
+        });
 
         try
         {
@@ -227,18 +243,10 @@ public sealed class TwainScannerBackend : IScannerBackend
             await process.StandardInput.WriteLineAsync(WorkerProtocol.SerializeCommand(acquireCmd));
             await process.StandardInput.FlushAsync(ct);
 
-            // 3. Boucle de lecture en flux
-            while (!process.HasExited && !ct.IsCancellationRequested)
+            // 3. Boucle de lecture en flux, jusqu'au bout : après un arrêt, les pages déjà numérisées arrivent encore
+            while (true)
             {
-                string? line;
-                try
-                {
-                    line = await ReadNextJsonLineAsync(process.StandardOutput, ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    yield break;
-                }
+                var line = await ReadNextJsonLineAsync(process.StandardOutput, CancellationToken.None);
 
                 if (line is null)
                 {
@@ -294,6 +302,11 @@ public sealed class TwainScannerBackend : IScannerBackend
                         TechnicalDetails = err.TechnicalDetails
                     };
                 }
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                yield break;
             }
 
             // Si le worker quitte inopinément sans BatchCompleteResponse
@@ -354,7 +367,33 @@ public sealed class TwainScannerBackend : IScannerBackend
 
     public Task CancelAsync(string scannerId, string jobId, CancellationToken ct = default)
     {
-        return StopAsync(scannerId, jobId, ct);
+        if (_activeWorkerProcesses.ContainsKey(jobId))
+        {
+            RequestStop(jobId);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(30);
+
+    private static string EnsureStopFlagDirectory(string jobId)
+    {
+        var path = WorkerProtocol.StopFlagPath(jobId);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        return path;
+    }
+
+    private void RequestStop(string jobId)
+    {
+        try
+        {
+            File.WriteAllBytes(EnsureStopFlagDirectory(jobId), []);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning($"Impossible de demander l'arrêt du job '{jobId}' : {ex.Message}");
+        }
     }
 
     public WorkerResolutionResult ResolveWorkerExecutablePath()

@@ -45,6 +45,14 @@ public static class WiaCapabilityMapper
         return duplex ? FeederFlag | DuplexFlag : FeederFlag;
     }
 
+    /// <summary>WIA_IPS_PAGE_SIZE (Wiadef.h). Les autres formats sont laissés à la détection automatique.</summary>
+    public static int ResolvePageSize(string? pageSize) => pageSize?.ToLowerInvariant() switch
+    {
+        "a4" => 0,       // WIA_PAGE_A4
+        "letter" => 1,   // WIA_PAGE_LETTER
+        _ => 100         // WIA_PAGE_AUTO
+    };
+
     public static int ResolveIntent(string pixelFormat) => pixelFormat.ToLowerInvariant() switch
     {
         "bw" => IntentText,

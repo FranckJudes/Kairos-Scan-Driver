@@ -73,6 +73,31 @@ public class MinimalPdfExporterTests
         Assert.Contains("9 0 obj", pdfText);
     }
 
+    [Theory]
+    [InlineData("bw", true)]
+    [InlineData("gray", false)]
+    public async Task ExportPdfAsync_ColorSpaceFollowsTheImage(string pixelFormat, bool singleChannel)
+    {
+        // Le format annoncé ne suffit pas : c'est le nombre de canaux du JPEG qui compte
+        using var image = singleChannel
+            ? (SixLabors.ImageSharp.Image)new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.L8>(20, 30)
+            : new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgb24>(20, 30);
+        using var jpeg = new MemoryStream();
+        image.Save(jpeg, new SixLabors.ImageSharp.Formats.Jpeg.JpegEncoder
+        {
+            ColorType = singleChannel
+                ? SixLabors.ImageSharp.Formats.Jpeg.JpegEncodingColor.Luminance
+                : SixLabors.ImageSharp.Formats.Jpeg.JpegEncodingColor.YCbCrRatio420
+        });
+        jpeg.Position = 0;
+        using var output = new MemoryStream();
+
+        await new MinimalPdfExporter().ExportPdfAsync([new(jpeg, 20, 30, Dpi: 300, PixelFormat: pixelFormat)], output);
+
+        var text = System.Text.Encoding.Latin1.GetString(output.ToArray());
+        Assert.Contains(singleChannel ? "/ColorSpace /DeviceGray" : "/ColorSpace /DeviceRGB", text);
+    }
+
     [Fact]
     public async Task ExportPdfAsync_WithZeroPages_ThrowsInvalidOperationException()
     {

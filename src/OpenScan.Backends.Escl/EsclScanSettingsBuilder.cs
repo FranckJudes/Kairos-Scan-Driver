@@ -12,7 +12,8 @@ public sealed record EsclJobParameters(
     string ColorMode,
     int Resolution,
     bool Duplex,
-    string DocumentFormat = "image/jpeg");
+    string DocumentFormat = "image/jpeg",
+    string? PageSize = null);
 
 /// <summary>
 /// Constructeur pur du document XML ScanSettings pour l'endpoint POST /eSCL/ScanJobs (section 3.1).
@@ -44,7 +45,8 @@ public static class EsclScanSettingsBuilder
             ColorMode: colorMode,
             Resolution: resolution,
             Duplex: isAdf && duplex,
-            DocumentFormat: "image/jpeg");
+            DocumentFormat: "image/jpeg",
+            PageSize: AsString(configuration.Effective.GetValueOrDefault("page_size"), "auto"));
     }
 
     public static string BuildXml(EsclJobParameters parameters)
@@ -63,11 +65,33 @@ public static class EsclScanSettingsBuilder
                 new XElement(scan + "XResolution", parameters.Resolution),
                 new XElement(scan + "YResolution", parameters.Resolution),
                 new XElement(pwg + "DocumentFormat", parameters.DocumentFormat),
-                new XElement(scan + "Duplex", parameters.Duplex ? "true" : "false")
+                new XElement(scan + "Duplex", parameters.Duplex ? "true" : "false"),
+                ScanRegions(pwg, parameters.PageSize)
             )
         );
 
         return doc.ToString();
+    }
+
+    // Dimensions en 1/300 de pouce ; sans région, le périphérique applique son format par défaut
+    private static XElement? ScanRegions(XNamespace pwg, string? pageSize)
+    {
+        (int Width, int Height)? size = pageSize?.ToLowerInvariant() switch
+        {
+            "a4" => (2480, 3508),
+            "a5" => (1748, 2480),
+            "letter" => (2550, 3300),
+            "legal" => (2550, 4200),
+            "a3" => (3508, 4961),
+            _ => null
+        };
+        return size is not { } region ? null : new XElement(pwg + "ScanRegions",
+            new XElement(pwg + "ScanRegion",
+                new XElement(pwg + "ContentRegionUnits", "escl:ThreeHundredthsOfInches"),
+                new XElement(pwg + "Width", region.Width),
+                new XElement(pwg + "Height", region.Height),
+                new XElement(pwg + "XOffset", 0),
+                new XElement(pwg + "YOffset", 0)));
     }
 
     private static string AsString(object? value, string fallback)

@@ -225,7 +225,8 @@ public sealed class JobManager
             throw;
         }
 
-        var jobCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        // Indépendant de la requête HTTP : l'acquisition continue après la réponse
+        var jobCts = new CancellationTokenSource();
         _runningJobs[job.Id] = jobCts;
 
         job.Status = JobStatus.Running;
@@ -246,10 +247,13 @@ public sealed class JobManager
         var job = await _jobRepository.GetAsync(jobId, ct)
             ?? throw new ScanEngineException(ErrorCode.JobNotFound, $"Job '{jobId}' introuvable.");
 
-        if (_runningJobs.TryGetValue(jobId, out var cts))
+        // Job déjà terminé : ne rien envoyer au scanner, une autre numérisation peut l'utiliser
+        if (!_runningJobs.TryGetValue(jobId, out var cts))
         {
-            cts.Cancel();
+            return;
         }
+
+        cts.Cancel();
 
         var scanner = _deviceManager.GetScanner(job.ScannerId);
         var backend = _deviceManager.GetBackendFor(scanner);
@@ -265,32 +269,27 @@ public sealed class JobManager
             FullMode = BoundedChannelFullMode.Wait
         });
 
-        var producer = ProduceAsync(job, backend, channel.Writer, ct);
-        var consumer = ConsumeAsync(job, channel.Reader, pageNumberOffset, ct);
+        // Débloque le producteur si le consommateur meurt ; un arrêt demandé, lui, laisse vider la file
+        using var consumerStopped = new CancellationTokenSource();
+        var producer = ProduceAsync(job, backend, channel.Writer, ct, consumerStopped.Token);
+        var consumer = ConsumeAsync(job, channel.Reader, pageNumberOffset, consumerStopped);
 
+        var eventName = EventNames.ScanCompleted;
         try
         {
             await Task.WhenAll(producer, consumer);
-
             job.Status = JobStatus.Completed;
-            job.CompletedAt = DateTimeOffset.UtcNow;
-            await _jobRepository.SaveAsync(job, CancellationToken.None);
-            await PublishJobEvent(EventNames.ScanCompleted, job, CancellationToken.None);
         }
         catch (OperationCanceledException)
         {
             job.Status = JobStatus.Cancelled;
-            job.CompletedAt = DateTimeOffset.UtcNow;
-            await _jobRepository.SaveAsync(job, CancellationToken.None);
-            await PublishJobEvent(EventNames.ScanCancelled, job, CancellationToken.None);
+            eventName = EventNames.ScanCancelled;
         }
         catch (ScanEngineException ex)
         {
             job.Status = ex.Recoverable ? JobStatus.RecoverableError : JobStatus.Error;
             job.Error = ex.ToScanError();
-            job.CompletedAt = DateTimeOffset.UtcNow;
-            await _jobRepository.SaveAsync(job, CancellationToken.None);
-            await PublishJobEvent(EventNames.ScanError, job, CancellationToken.None);
+            eventName = EventNames.ScanError;
         }
         catch (Exception ex)
         {
@@ -302,19 +301,28 @@ public sealed class JobManager
                 JobId = job.Id,
                 Recoverable = true
             };
-            job.CompletedAt = DateTimeOffset.UtcNow;
-            await _jobRepository.SaveAsync(job, CancellationToken.None);
-            await PublishJobEvent(EventNames.ScanError, job, CancellationToken.None);
+            eventName = EventNames.ScanError;
+        }
+
+        // Le scanner est libéré AVANT d'annoncer la fin : une reprise ou un nouveau scan peut suivre aussitôt
+        try
+        {
+            await backend.CloseAsync(job.ScannerId, CancellationToken.None);
         }
         finally
         {
-            _deviceManager.Release(job.ScannerId);
             _runningJobs.TryRemove(job.Id, out _);
-            await backend.CloseAsync(job.ScannerId, CancellationToken.None);
+            _deviceManager.Release(job.ScannerId);
         }
+
+        job.CompletedAt = DateTimeOffset.UtcNow;
+        await _jobRepository.SaveAsync(job, CancellationToken.None);
+        await PublishJobEvent(eventName, job, CancellationToken.None);
     }
 
-    private static async Task ProduceAsync(ScanJob job, IScannerBackend backend, ChannelWriter<AcquiredPage> writer, CancellationToken ct)
+    private static async Task ProduceAsync(
+        ScanJob job, IScannerBackend backend, ChannelWriter<AcquiredPage> writer,
+        CancellationToken ct, CancellationToken consumerStopped)
     {
         Exception? failure = null;
         try
@@ -322,12 +330,16 @@ public sealed class JobManager
             await backend.StartAsync(job.ScannerId, job.Id, ct);
             await foreach (var page in backend.AcquireAsync(job.ScannerId, job.Id, ct))
             {
-                await writer.WriteAsync(page, ct);
+                // Une page déjà numérisée n'est jamais abandonnée, même après un arrêt demandé
+                await writer.WriteAsync(page, consumerStopped);
             }
+            // Certains pilotes terminent sans exception quand on les arrête
+            ct.ThrowIfCancellationRequested();
         }
         catch (Exception ex)
         {
-            failure = ex;
+            // Un pilote interrompu peut échouer autrement : c'est toujours un arrêt demandé
+            failure = ct.IsCancellationRequested ? new OperationCanceledException(ct) : ex;
         }
         finally
         {
@@ -335,8 +347,22 @@ public sealed class JobManager
         }
     }
 
-    private async Task ConsumeAsync(ScanJob job, ChannelReader<AcquiredPage> reader, int pageNumberOffset, CancellationToken ct)
+    private async Task ConsumeAsync(ScanJob job, ChannelReader<AcquiredPage> reader, int pageNumberOffset, CancellationTokenSource stopped)
     {
+        try
+        {
+            await PersistPagesAsync(job, reader, pageNumberOffset);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            stopped.Cancel();
+            throw;
+        }
+    }
+
+    private async Task PersistPagesAsync(ScanJob job, ChannelReader<AcquiredPage> reader, int pageNumberOffset)
+    {
+        var ct = CancellationToken.None;
         await foreach (var acquired in reader.ReadAllAsync(ct))
         {
             var pageNumber = acquired.PageNumber + pageNumberOffset;

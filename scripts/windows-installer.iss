@@ -74,6 +74,15 @@ Filename: "sc.exe"; Parameters: "stop OpenScanAgent"; Flags: runhidden; RunOnceI
 Filename: "cmd.exe"; Parameters: "/c timeout /t 2 /nobreak >nul & sc.exe delete OpenScanAgent"; Flags: runhidden; RunOnceId: "DeleteService"
 
 [Code]
+// Mise à jour : les fichiers sont verrouillés tant que le service tourne
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\net.exe'), 'stop OpenScanAgent', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+end;
+
 function ServiceExists(): Boolean;
 var
   ResultCode: Integer;

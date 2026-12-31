@@ -32,6 +32,12 @@ if (-not (Test-Path $DataDir)) {
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 }
 
+# Mise à jour : les fichiers sont verrouillés tant que le service tourne
+if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+    Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+}
+
 # 3. Déploiement des binaires
 if ([string]::IsNullOrWhiteSpace($SourceDir)) {
     $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path

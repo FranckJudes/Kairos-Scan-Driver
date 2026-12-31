@@ -145,7 +145,11 @@ public sealed class SaneScannerBackend : IScannerBackend
         // réellement exposé par ce scanner (sinon scanimage échouerait sur une option inconnue).
         var softwareCrop = options.SupportsSoftwareCrop && pageSize.Equals("auto", StringComparison.OrdinalIgnoreCase);
 
-        _jobSettings[jobId] = new ResolvedJobSettings(scannerId, saneSource, saneMode, resolution, requestedSource.Equals("adf", StringComparison.OrdinalIgnoreCase), softwareCrop);
+        _jobSettings[jobId] = new ResolvedJobSettings(scannerId, saneSource, saneMode, resolution, requestedSource.Equals("adf", StringComparison.OrdinalIgnoreCase), softwareCrop)
+        {
+            GeometryArguments = SanePageGeometry.BuildArguments(
+                options, pageSize, requestedSource.Equals("adf", StringComparison.OrdinalIgnoreCase))
+        };
     }
 
     public Task StartAsync(string scannerId, string jobId, CancellationToken ct = default) => Task.CompletedTask;
@@ -186,30 +190,23 @@ public sealed class SaneScannerBackend : IScannerBackend
             arguments.Add("--batch-count=1");
         }
 
+        arguments.AddRange(settings.GeometryArguments);
+
         if (settings.SoftwareCrop)
         {
             arguments.Add("--swcrop=yes");
         }
 
         using var process = StartScanimage(arguments);
-        using var killOnCancel = ct.Register(() =>
-        {
-            try
-            {
-                if (!process.HasExited)
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-            }
-            catch (InvalidOperationException) { }
-        });
+        using var stopOnCancel = ct.Register(() => _ = StopScanimageAsync(process));
 
         try
         {
-            var stderrTask = process.StandardError.ReadToEndAsync(ct);
+            // Lecture non annulée : après un arrêt, les pages déjà écrites doivent encore être livrées
+            var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
             var pageNumber = 0;
             string? line;
-            while ((line = await process.StandardOutput.ReadLineAsync(ct)) is not null)
+            while ((line = await process.StandardOutput.ReadLineAsync(CancellationToken.None)) is not null)
             {
                 var path = line.Trim();
                 if (path.Length == 0 || !File.Exists(path))
@@ -233,8 +230,9 @@ public sealed class SaneScannerBackend : IScannerBackend
                 };
             }
 
-            await process.WaitForExitAsync(ct);
+            await process.WaitForExitAsync(CancellationToken.None);
             var stderrText = await stderrTask;
+            ct.ThrowIfCancellationRequested();
 
             if (process.ExitCode != 0 && !stderrText.Contains("out of documents", StringComparison.OrdinalIgnoreCase))
             {
@@ -386,6 +384,38 @@ public sealed class SaneScannerBackend : IScannerBackend
         };
     }
 
+    private const int SigInt = 2;
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "kill", SetLastError = true)]
+    private static extern int SendSignal(int pid, int signal);
+
+    // SIGINT laisse scanimage appeler sane_cancel : un arrêt brutal peut laisser le scanner occupé
+    private static async Task StopScanimageAsync(Process process)
+    {
+        try
+        {
+            if (process.HasExited)
+            {
+                return;
+            }
+
+            if (!OperatingSystem.IsWindows())
+            {
+                SendSignal(process.Id, SigInt);
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                try
+                {
+                    await process.WaitForExitAsync(timeout.Token);
+                    return;
+                }
+                catch (OperationCanceledException) { /* ne répond pas : arrêt forcé */ }
+            }
+
+            process.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException) { /* déjà terminé */ }
+    }
+
     private static Process StartScanimage(IReadOnlyList<string> arguments)
     {
         var process = new Process
@@ -464,5 +494,8 @@ public sealed class SaneScannerBackend : IScannerBackend
         };
     }
 
-    private sealed record ResolvedJobSettings(string ScannerId, string SaneSource, string SaneMode, int Resolution, bool IsAdf, bool SoftwareCrop);
+    private sealed record ResolvedJobSettings(string ScannerId, string SaneSource, string SaneMode, int Resolution, bool IsAdf, bool SoftwareCrop)
+    {
+        public IReadOnlyList<string> GeometryArguments { get; init; } = [];
+    }
 }

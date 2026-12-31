@@ -10,7 +10,10 @@ public sealed record SaneDeviceOptions(
     IReadOnlyList<int> Resolutions,
     double? MaxPageWidthMm,
     double? MaxPageHeightMm,
-    bool SupportsSoftwareCrop);
+    bool SupportsSoftwareCrop,
+    double? MaxScanWidthMm = null,
+    double? MaxScanHeightMm = null,
+    bool SupportsAutoLength = false);
 
 
 public static class SaneOptionsParser
@@ -26,7 +29,17 @@ public static class SaneOptionsParser
         var maxHeight = ParseMaxMillimeters(helpOutput, "page-height");
         var supportsSoftwareCrop = ParseBooleanOption(helpOutput, "swcrop");
 
-        return new SaneDeviceOptions(sourceValues, modeValues, resolutions, maxWidth, maxHeight, supportsSoftwareCrop);
+        return new SaneDeviceOptions(sourceValues, modeValues, resolutions, maxWidth, maxHeight, supportsSoftwareCrop,
+            ParseGeometryMax(helpOutput, "x"), ParseGeometryMax(helpOutput, "y"), ParseBooleanOption(helpOutput, "ald"));
+    }
+
+    // Zone numérisée : "    -x 0..221.121mm (in steps of …) [215.872]"
+    private static double? ParseGeometryMax(string helpOutput, string axis)
+    {
+        var match = Regex.Match(helpOutput, $@"^\s*-{axis}\s+.*?\.\.\s*(?<max>[\d.]+)mm", RegexOptions.Multiline);
+        return match.Success && double.TryParse(match.Groups["max"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+            ? value
+            : null;
     }
 
     // Les options booléennes de scanimage --help s'affichent sous la forme

@@ -224,6 +224,8 @@ public sealed class TwainSession : IDisposable
             // Boucle de pompage de messages Win32 (États 5 -> 6 -> 7)
             var pageNumber = 0;
             var stopRequested = false;
+            var feederStopped = false;
+            var stopFlag = WorkerProtocol.StopFlagPath(jobId);
 
             while (_dsEnabled && !stopRequested)
             {
@@ -302,6 +304,22 @@ public sealed class TwainSession : IDisposable
                             {
                                 InvokeDsm(ref _appIdentity, ref _dsIdentity, DG_CONTROL, DAT_PENDINGXFERS, MSG_ENDXFER, pendingPtr);
                                 pending = Marshal.PtrToStructure<TW_PENDINGXFERS>(pendingPtr);
+                                if (pending.Count != 0 && !feederStopped && File.Exists(stopFlag))
+                                {
+                                    feederStopped = true;
+                                    // Le chargeur s'arrête ; les feuilles déjà numérisées restent à transférer
+                                    if (InvokeDsm(ref _appIdentity, ref _dsIdentity, DG_CONTROL, DAT_PENDINGXFERS, MSG_STOPFEEDER, pendingPtr) == TWRC_SUCCESS)
+                                    {
+                                        pending = Marshal.PtrToStructure<TW_PENDINGXFERS>(pendingPtr);
+                                    }
+                                    else
+                                    {
+                                        // Pilote sans arrêt de chargeur : il ne numérise pas en avance, on abandonne la suite
+                                        InvokeDsm(ref _appIdentity, ref _dsIdentity, DG_CONTROL, DAT_PENDINGXFERS, MSG_RESET, pendingPtr);
+                                        pending.Count = 0;
+                                    }
+                                }
+
                                 if (pending.Count == 0)
                                 {
                                     transferMore = false;
@@ -347,8 +365,6 @@ public sealed class TwainSession : IDisposable
                     DispatchMessageW(ref msg);
                 }
             }
-
-            onBatchComplete();
         }
         finally
         {
@@ -356,6 +372,9 @@ public sealed class TwainSession : IDisposable
             DisableDataSource();
             CloseDataSource();
         }
+
+        // Annoncé une fois le scanner refermé : l'agent arrête le worker dès qu'il reçoit la fin du lot
+        onBatchComplete();
     }
 
     private void OpenDataSource(string scannerId)
